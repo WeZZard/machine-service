@@ -865,6 +865,7 @@ impl Fixture {
             host: "127.0.0.1".to_string(),
             port: 6240,
             guest_link,
+            role: machine_service_core::config::NodeRole::Worker,
         };
         let host = Arc::new(FakeHost::new(root.join("home")));
         host.stub_transfer.store(stub, Ordering::SeqCst);

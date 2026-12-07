@@ -37,13 +37,14 @@ sequenceDiagram
 - A durable machine admits one lease at a time (DC-26).
 - The rule is enforced by a host-wide lock file, `/var/tmp/com.wezzard.machine-service/durable-machine.lock`, which every instance on the Mac uses, whatever its state directory. A second instance started for tests therefore cannot lease a Mac that the installed instance has leased.
 - The lock file names its holder: the instance's state directory, the `lease_id`, the purpose and the expiry time.
-- An acquisition while the machine is leased fails with HTTP 409 and the error `durable machine leased: <name> (purpose <purpose>, until <time>)`. A client that waits for capacity treats it like the virtual-machine capacity refusal ([CN-1](consumers.md#cn-1-mcp-relay)).
+- An acquisition while the machine is leased fails with HTTP 409 and the error `durable machine leased: <name> (purpose <purpose>, until <time>)`, accompanied by structured `code` (`DURABLE_MACHINE_LEASED` or `EXCLUSIVE_LEASE_HELD`), `retryable: true`, and `active_leases` ([IA-4](isolation-and-admission.md#ia-4-structured-http-409-admission-refusals), [CN-1](consumers.md#cn-1-mcp-relay)).
+- When a lease requests `isolation: "exclusive"`, whole-host exclusivity also coordinates with virtual machine leases on the same instance under one `HostAdmission` lock ([IA-3](isolation-and-admission.md#ia-3-whole-host-isolation-and-resource-budget-ledger), DC-359).
 
 ## DM-3: Acquire
 
 - `POST /acquire` with `machine` set to the durable machine's name asks for a durable lease. With `image`, it asks for a virtual machine as today. A request that sets both is refused with HTTP 400.
 - An instance whose exposure is off refuses every durable request with HTTP 404 and `durable machine not exposed on <instance>`, before any lock or workspace is touched.
-- A durable request accepts `purpose`, `ttl_hours`, `env` and `machine`. `env` is `default`, which loads the machine's agent keys ([AK](agent-keys.md)), or `none`, which loads no keys.
+- A durable request accepts `purpose`, `ttl_hours`, `env`, `machine`, `isolation` (`shared` by default or `exclusive`), and `allow_control` (`false` by default) ([IA-3](isolation-and-admission.md#ia-3-whole-host-isolation-and-resource-budget-ledger), DC-359). `env` is `default`, which loads the machine's agent keys ([AK](agent-keys.md)), or `none`, which loads no keys.
 - A durable request refuses `cpu`, `memory_mb`, `disk_gb`, `vnc`, `network`, `source` and `expected_source_fingerprint` with HTTP 400, because none of them can be applied to a running Mac.
 - Acquisition takes the lock, creates the workspace, captures the login environment ([DM-4](#dm-4-exec)), takes the inventory before the lease ([HY-4](hygiene.md#hy-4-inventory-before-and-after)) and refreshes the expensive facts ([MM-4](machines.md#mm-4-when-facts-are-observed)). It does not wait for any boot, so it is expected to finish within a minute.
 - A failure at any step releases the lock, removes the workspace and drops the record, as US-N2 requires for virtual machines.

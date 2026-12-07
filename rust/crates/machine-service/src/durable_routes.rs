@@ -240,19 +240,23 @@ fn admit_current_client(machine: &Arc<DurableMachine>, relay: &Arc<Relay>) {
 
 /// Build the durable machine. Call once at startup, before the relay link
 /// is installed and before [`start`].
-pub fn install(service: &Service) -> Result<(), String> {
+pub fn install(service: &Arc<Service>) -> Result<(), String> {
     let probe = std::env::current_exe().ok().map(|exe| {
         vec![
             exe.to_string_lossy().to_string(),
             "--probe-host".to_string(),
         ]
     });
-    let config = DurableConfig::from_environment(
+    let mut config = DurableConfig::from_environment(
         &service.config.state_dir,
         &service.config.log_file,
         probe,
     )?;
+    config.role = service.config.role;
     let machine = Arc::new(DurableMachine::new(config)?);
+    let peer: Arc<dyn machine_service_core::durable::lease::HostPeer> = Arc::<Service>::clone(service);
+    machine.attach_host_peer(peer);
+    service.install_durable(Arc::clone(&machine));
     MACHINE
         .set(machine)
         .map_err(|_| "durable machine installed twice".to_string())
@@ -346,6 +350,9 @@ pub fn identity(virtual_kind: bool) -> Option<(String, String, Vec<&'static str>
 pub fn extend_machines(body: &mut Value) {
     let Some(machine) = machine() else { return };
     let name = machine.name();
+    body["instance"] = json!(name);
+    body["machine_id"] = json!(machine.machine_id);
+    body["role"] = json!(machine.config.role.as_str());
     if let Some(offers) = body.get_mut("offers").and_then(Value::as_array_mut) {
         for offer in offers.iter_mut() {
             if let Some(object) = offer.as_object_mut() {

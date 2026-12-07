@@ -599,6 +599,7 @@ mod tests {
         let (user, uid, _) = super::super::config::account();
         let config = DurableConfig {
             exposed: true,
+            role: crate::config::NodeRole::Worker,
             instance: "test-mac".to_string(),
             home: root.path().to_path_buf(),
             user,

@@ -70,3 +70,10 @@ The orchestrator's defining duty: **teardown happens even when the work fails**.
 - See [HY-5](../arch/hygiene.md#hy-5-coexistence-with-the-ci-runner).
 
 **Tests:** AC-32 in [orchestrator.acceptance](../acceptance/orchestrator.acceptance).
+
+## US39 — Whole-host isolation, node roles, resource budgets, and telemetry admission
+
+- As an orchestrator, I want each instance to declare its node role, publish live host telemetry and resource reservations on `GET /machines`, and enforce atomic `exclusive` versus `shared` whole-host admission on `POST /acquire`, so that timing-sensitive workloads run without CPU or GPU contention and fail fast with structured HTTP 409 errors when capacity is full.
+- See [IA](../arch/isolation-and-admission.md).
+
+**Tests:** AC-71 to AC-75 in [orchestrator.acceptance](../acceptance/orchestrator.acceptance).

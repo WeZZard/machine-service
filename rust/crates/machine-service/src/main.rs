@@ -6,9 +6,10 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use machine_service_core::config::{Config, GuestLink};
+use machine_service_core::config::{Config, GuestLink, NodeRole};
 use machine_service_core::error::{OpError, OpResult};
 use machine_service_core::service::Service;
+use machine_service_core::telemetry::{parse_allow_control, IsolationMode};
 use machine_service_core::{
     acquisition_options, application_catalog, control_only, environment, snapshot,
 };
@@ -70,6 +71,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         None => Config::legacy(),
     };
     config.guest_link = GuestLink::from_environment()?;
+    config.role = NodeRole::from_environment()?;
     // A second instance runs only on resources of its own, and says so in
     // `/health`, the one mark the live tools accept (DC-244).
     let home = std::env::var_os("HOME")
@@ -319,6 +321,13 @@ fn handle(service: &Service, mut request: Request) {
         }
         Err(error) => {
             let mut body = json!({"error": error.to_string()});
+            if let Some(details) = &error.details {
+                if let Some(obj) = body.as_object_mut() {
+                    for (key, value) in details {
+                        obj.insert(key.clone(), value.clone());
+                    }
+                }
+            }
             if error.uncertain {
                 body["outcome"] = json!("uncertain");
             }
@@ -427,7 +436,11 @@ fn handle_get(service: &Service, request: &mut Request, url: &str) -> OpResult<(
         ));
     }
     if path == "/health" {
-        let mut body = json!({"ok": true, "service": "machine-service"});
+        let mut body = json!({
+            "ok": true,
+            "service": "machine-service",
+            "role": service.config.role.as_str(),
+        });
         // A health check never waits for a rebuild; a changed file reads as
         // `stale` until the rebuild this read starts has finished (IC-5).
         let catalog = service.catalog.peek();
@@ -572,6 +585,14 @@ fn handle_post(service: &Service, request: &mut Request, url: &str) -> OpResult<
                 json!({"error": format!("this instance cannot create virtual machines: {reason}")}),
             ));
         }
+        let isolation = match IsolationMode::parse_json(body.get("isolation")) {
+            Ok(mode) => mode,
+            Err(error) => return Ok((400, json!({"error": error}))),
+        };
+        let allow_control = match parse_allow_control(body.get("allow_control")) {
+            Ok(flag) => flag,
+            Err(error) => return Ok((400, json!({"error": error}))),
+        };
         machine_service_core::network::validate_request(&body)?;
         let egress = machine_service_core::network::validate_egress(&body)?;
         let Some(purpose) = body.get("purpose").and_then(Value::as_str) else {
@@ -583,7 +604,7 @@ fn handle_post(service: &Service, request: &mut Request, url: &str) -> OpResult<
             .unwrap_or_else(|| machine_service_core::packs::DEFAULT_PACK.to_string());
         let ttl = body.get("ttl_hours").cloned().unwrap_or_else(|| json!(24));
         check_option_integers(&body)?;
-        let record = service.acquire(
+        let record = service.acquire_with_options(
             purpose,
             &image,
             &env,
@@ -598,6 +619,8 @@ fn handle_post(service: &Service, request: &mut Request, url: &str) -> OpResult<
             body.get("expected_source_fingerprint"),
             body.get("vnc").and_then(Value::as_bool).unwrap_or(false),
             egress,
+            isolation,
+            allow_control,
         )?;
         return Ok((200, record));
     }

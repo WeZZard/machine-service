@@ -123,6 +123,10 @@ pub fn daemon_command_on(root: &Path, lifeline: &Lifeline) -> Isolated {
             "MACHINE_SERVICE_TEST_PROCESSES",
             root.join("processes.json"),
         )
+        .env(
+            "MACHINE_SERVICE_TEST_TELEMETRY",
+            root.join("telemetry.json"),
+        )
         .env("MACHINE_SERVICE_TEST_TOOLS", root.join("tools"));
     command
 }

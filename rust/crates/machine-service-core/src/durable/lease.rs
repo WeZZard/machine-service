@@ -77,6 +77,32 @@ impl Reply {
             body: json!({"error": message.into()}),
         }
     }
+
+    /// A structured HTTP 409 capacity or contention refusal (`IA-4`).
+    pub fn capacity(
+        message: impl Into<String>,
+        code: &str,
+        mut extra: serde_json::Map<String, Value>,
+    ) -> Self {
+        extra.insert("error".to_string(), Value::String(message.into()));
+        extra.insert("code".to_string(), Value::String(code.to_string()));
+        extra.insert("retryable".to_string(), Value::Bool(true));
+        Self {
+            status: 409,
+            body: Value::Object(extra),
+        }
+    }
+}
+
+/// Host-wide coordination seam linking [`DurableMachine`] with the daemon's
+/// virtual-machine [`crate::service::Service`] (`IA-3`).
+pub trait HostPeer: Send + Sync {
+    /// Active virtual machine lease records (`ACTIVE_STATES`).
+    fn active_virtual_leases(&self) -> Vec<Value>;
+    /// Current host telemetry snapshot (`IA-2`).
+    fn telemetry(&self) -> crate::telemetry::HostTelemetry;
+    /// Shared outer host-wide admission lock (`IA-3`).
+    fn admission_lock(&self) -> &Mutex<()>;
 }
 
 /// The in-memory part of the current lease.
@@ -113,6 +139,10 @@ pub struct DurableMachine {
     /// Whether a pass over the pending purges runs, and whether another
     /// was asked for while it ran (DC-177).
     retry: Mutex<relay::Retry>,
+    /// Peer virtual-machine service sharing this host's admission lock (`IA-3`).
+    peer: std::sync::OnceLock<Arc<dyn HostPeer>>,
+    /// Fallback admission lock when no [`HostPeer`] is attached.
+    local_admission: Mutex<()>,
 }
 
 /// How the in-session fallback runs a command.
@@ -150,7 +180,21 @@ impl DurableMachine {
             relay: std::sync::OnceLock::new(),
             purges: Mutex::new(()),
             retry: Mutex::new(relay::Retry::default()),
+            peer: std::sync::OnceLock::new(),
+            local_admission: Mutex::new(()),
         })
+    }
+
+    /// Link the daemon's virtual-machine service for cross-kind admission
+    /// serialization (`IA-3`).
+    pub fn attach_host_peer(&self, peer: Arc<dyn HostPeer>) {
+        let _ = self.peer.set(peer);
+    }
+
+    /// The current non-released durable lease record, if any.
+    pub fn active_lease_record(&self) -> Option<Value> {
+        self.current_record()
+            .filter(|record| record["state"] != "released")
     }
 
     /// Whether this instance exposes its Mac (DC-39).
@@ -347,6 +391,9 @@ impl DurableMachine {
             name: granted_name(record).to_string(),
             ttl_expires_at: ttl,
             reclaim_at: ttl + self.config.grace_hours * 3600.0,
+            isolation: crate::telemetry::IsolationMode::of_record(record)
+                .as_str()
+                .to_string(),
         }
     }
 
@@ -389,6 +436,8 @@ impl DurableMachine {
             "kind": "durable",
             "instance": name,
             "machine_id": self.machine_id,
+            "role": self.config.role.as_str(),
+            "isolation": lease.map(|record| crate::telemetry::IsolationMode::of_record(record).as_str()),
             "state": state,
             "lease_id": field("lease_id"),
             "granted_name": lease.map(granted_name).map(str::to_string),
@@ -511,6 +560,14 @@ impl DurableMachine {
                 return Reply::error(400, format!("{field} does not apply to a durable machine"));
             }
         }
+        let isolation = match crate::telemetry::IsolationMode::parse_json(body.get("isolation")) {
+            Ok(mode) => mode,
+            Err(error) => return Reply::error(400, error),
+        };
+        let allow_control = match crate::telemetry::parse_allow_control(body.get("allow_control")) {
+            Ok(flag) => flag,
+            Err(error) => return Reply::error(400, error),
+        };
         let Some(purpose) = body.get("purpose").and_then(Value::as_str) else {
             return Reply::error(400, "'purpose' (string) is required");
         };
@@ -543,9 +600,10 @@ impl DurableMachine {
         if let ("unavailable", Some(reason)) =
             super::capabilities::durable_state(None, &display, &self.config.user)
         {
-            return Reply::error(
-                409,
+            return Reply::capacity(
                 format!("durable machine unavailable: {} ({reason})", self.name()),
+                "DURABLE_MACHINE_UNAVAILABLE",
+                serde_json::Map::new(),
             );
         }
 
@@ -557,7 +615,8 @@ impl DurableMachine {
             drop(current_name);
             return self.unknown_name(&name);
         }
-        // Reserve: the lease state, then the host-wide lock (DM-2).
+        // Reserve: outer host-wide admission lock, then durable store and
+        // host-wide durable lock (DM-2, IA-3).
         let now = unix_now();
         let lease_id = uuid::Uuid::new_v4().simple().to_string();
         let workspace = self.config.workspace(&lease_id);
@@ -566,6 +625,8 @@ impl DurableMachine {
             "kind": "durable",
             "instance": name,
             "machine_id": self.machine_id,
+            "role": self.config.role.as_str(),
+            "isolation": isolation.as_str(),
             "lease_id": lease_id,
             // MI-3 / DC-89: immutable for the whole lease, including restarts.
             "granted_name": name,
@@ -585,6 +646,26 @@ impl DurableMachine {
             "state_dir": self.config.state_dir.to_string_lossy(),
         });
         {
+            let _admission = match self.peer.get() {
+                Some(peer) => match peer.admission_lock().lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return Reply::error(500, "host admission lock poisoned"),
+                },
+                None => match self.local_admission.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return Reply::error(500, "host admission lock poisoned"),
+                },
+            };
+            if self.config.role == crate::config::NodeRole::Control
+                && isolation == crate::telemetry::IsolationMode::Exclusive
+                && !allow_control
+            {
+                let message = format!(
+                    "control node {name} refuses unpinned exclusive leases (role=control)"
+                );
+                self.log(&format!("durable acquire refused (purpose={purpose}): {message}"));
+                return Reply::capacity(message, "ROLE_CONTROL_EXCLUDED", serde_json::Map::new());
+            }
             let Ok(_store) = self.store.lock() else {
                 return Reply::error(500, "durable state poisoned");
             };
@@ -595,10 +676,100 @@ impl DurableMachine {
                         current["purpose"].as_str().unwrap_or_default(),
                         current["ttl_expires_at"].as_f64().unwrap_or_default(),
                     );
+                    let code = if crate::telemetry::IsolationMode::of_record(&current)
+                        == crate::telemetry::IsolationMode::Exclusive
+                    {
+                        "EXCLUSIVE_LEASE_HELD"
+                    } else {
+                        "DURABLE_MACHINE_LEASED"
+                    };
+                    let mut extra = serde_json::Map::new();
+                    extra.insert(
+                        "active_leases".to_string(),
+                        Value::Array(vec![crate::service::Service::summarize_lease(
+                            &current, "durable", now,
+                        )]),
+                    );
                     self.log(&format!(
                         "durable acquire refused (purpose={purpose}): {message}"
                     ));
-                    return Reply::error(409, message);
+                    return Reply::capacity(message, code, extra);
+                }
+            }
+            let virtual_leases = self
+                .peer
+                .get()
+                .map(|peer| peer.active_virtual_leases())
+                .unwrap_or_default();
+            if !virtual_leases.is_empty() {
+                let summaries: Vec<Value> = virtual_leases
+                    .iter()
+                    .map(|vm| crate::service::Service::summarize_lease(vm, "virtual", now))
+                    .collect();
+                if let Some(exclusive_vm) = virtual_leases.iter().find(|vm| {
+                    crate::telemetry::IsolationMode::of_record(vm)
+                        == crate::telemetry::IsolationMode::Exclusive
+                }) {
+                    let holder_purpose = exclusive_vm
+                        .get("purpose")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let holder_id = exclusive_vm
+                        .get("lease_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let message = format!(
+                        "exclusive lease held on {name} (purpose {holder_purpose}, lease_id {holder_id})"
+                    );
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("active_leases".to_string(), Value::Array(summaries));
+                    self.log(&format!(
+                        "durable acquire refused (purpose={purpose}): {message}"
+                    ));
+                    return Reply::capacity(message, "EXCLUSIVE_LEASE_HELD", extra);
+                }
+                if isolation == crate::telemetry::IsolationMode::Exclusive {
+                    let message = format!(
+                        "exclusive isolation refused on {name}: {} shared lease(s) active",
+                        virtual_leases.len()
+                    );
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("active_leases".to_string(), Value::Array(summaries));
+                    self.log(&format!(
+                        "durable acquire refused (purpose={purpose}): {message}"
+                    ));
+                    return Reply::capacity(message, "SHARED_LEASES_ACTIVE", extra);
+                }
+            }
+            if isolation == crate::telemetry::IsolationMode::Exclusive {
+                let telemetry = self
+                    .peer
+                    .get()
+                    .map(|peer| peer.telemetry())
+                    .unwrap_or_else(|| {
+                        crate::telemetry::sample(&self.config.ci_root, self.config.uid)
+                    });
+                if telemetry.ci_runner_busy {
+                    let message = format!(
+                        "exclusive isolation refused on {name}: CI runner is busy"
+                    );
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("telemetry".to_string(), telemetry.to_json());
+                    self.log(&format!(
+                        "durable acquire refused (purpose={purpose}): {message}"
+                    ));
+                    return Reply::capacity(message, "CI_RUNNER_BUSY", extra);
+                }
+                if let Some(detail) = telemetry.exclusive_unhealthy_reason() {
+                    let message = format!(
+                        "exclusive isolation refused on {name}: host telemetry unhealthy ({detail})"
+                    );
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("telemetry".to_string(), telemetry.to_json());
+                    self.log(&format!(
+                        "durable acquire refused (purpose={purpose}): {message}"
+                    ));
+                    return Reply::capacity(message, "TELEMETRY_UNHEALTHY", extra);
                 }
             }
             match self.lock.take(&self.holder(&record), now) {
@@ -606,11 +777,28 @@ impl DurableMachine {
                 Err(LockError::Held(holder)) => {
                     let message =
                         self.leased_message(&name, &holder.purpose, holder.ttl_expires_at);
+                    let code = if holder.isolation == "exclusive" {
+                        "EXCLUSIVE_LEASE_HELD"
+                    } else {
+                        "DURABLE_MACHINE_LEASED"
+                    };
+                    let mut extra = serde_json::Map::new();
+                    extra.insert(
+                        "active_leases".to_string(),
+                        json!([{
+                            "name": holder.name,
+                            "lease_id": holder.lease_id,
+                            "purpose": holder.purpose,
+                            "kind": "durable",
+                            "isolation": holder.isolation,
+                            "ttl_remaining_seconds": ((holder.ttl_expires_at - now).max(0.0)).round() as i64,
+                        }]),
+                    );
                     self.log(&format!(
                         "durable acquire refused (purpose={purpose}): {message}; held from {}",
                         holder.state_dir
                     ));
-                    return Reply::error(409, message);
+                    return Reply::capacity(message, code, extra);
                 }
                 Err(LockError::Unusable(reason)) => {
                     return Reply::error(409, format!("durable lease lock unusable: {reason}"));

@@ -41,8 +41,11 @@ pub fn validate_request(body: &Value) -> OpResult<RequestedNetwork> {
     let mut ordinary = body.clone();
     if let Some(object) = ordinary.as_object_mut() {
         // The control-only validator reads an absent network as NAT, the
-        // ordinary branch every guest network shares.
+        // ordinary branch every guest network shares; host-level isolation
+        // fields are validated separately (IA-3, DC-359).
         object.remove("network");
+        object.remove("isolation");
+        object.remove("allow_control");
     }
     control_only::validate_request(&ordinary).map_err(|error| OpError::new(error.to_string()))?;
     let network =

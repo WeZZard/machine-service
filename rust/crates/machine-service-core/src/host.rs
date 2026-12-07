@@ -251,6 +251,24 @@ pub trait Host: Send + Sync {
             .join(".tart")
     }
 
+    /// Live host telemetry, or `None` for in-memory fake hosts that use
+    /// default nominal idle telemetry (`IA-2`).
+    fn telemetry(&self) -> Option<crate::telemetry::HostTelemetry> {
+        None
+    }
+
+    /// Enforceable host resource budget `(logical_cpus, memory_mb)` for
+    /// `shared` virtual leases, or `None` when not enforced (`IA-3`).
+    fn host_resources(&self) -> Option<(i64, i64)> {
+        None
+    }
+
+    /// Host resources `(logical_cpus, memory_mb)` reported on `GET /machines`.
+    fn reported_host_resources(&self) -> (i64, i64) {
+        self.host_resources()
+            .unwrap_or_else(crate::telemetry::host_hw_resources)
+    }
+
     // ---------------------------------------------------------------- derived
 
     /// `[(name, state)]` for local VMs, parsed from `tart list`.
@@ -513,5 +531,28 @@ impl Host for RealHost {
         self.home_dir()
             .unwrap_or_else(|| PathBuf::from("/"))
             .join(".tart")
+    }
+
+    fn telemetry(&self) -> Option<crate::telemetry::HostTelemetry> {
+        let ci_root = self
+            .home_dir()
+            .unwrap_or_else(|| PathBuf::from("/"))
+            .join("actions-runner");
+        // SAFETY: `geteuid` only reads process state.
+        let uid = unsafe { libc::geteuid() };
+        Some(crate::telemetry::sample(&ci_root, uid))
+    }
+
+    fn host_resources(&self) -> Option<(i64, i64)> {
+        if service_layout::test_build::is_isolated() {
+            crate::telemetry::test_resource_budget()
+        } else {
+            Some(crate::telemetry::host_hw_resources())
+        }
+    }
+
+    fn reported_host_resources(&self) -> (i64, i64) {
+        crate::telemetry::test_resource_budget()
+            .unwrap_or_else(crate::telemetry::host_hw_resources)
     }
 }

@@ -121,7 +121,11 @@ pub fn capacity_refusal(status: u16, error: &str) -> bool {
     status == 409
         && (error.starts_with("durable machine leased")
             || error.starts_with("durable machine unavailable")
-            || error.contains("VM limit reached"))
+            || error.contains("VM limit reached")
+            || error.starts_with("exclusive lease held")
+            || error.starts_with("exclusive isolation refused")
+            || error.starts_with("host resource budget reached")
+            || error.starts_with("control node "))
 }
 
 #[cfg(test)]

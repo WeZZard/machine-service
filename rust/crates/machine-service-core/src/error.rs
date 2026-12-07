@@ -13,6 +13,8 @@ pub struct OpError {
     /// failed (`docs/arch/guest-session.md`, GS-5). The daemon reports it as
     /// `"outcome": "uncertain"`.
     pub uncertain: bool,
+    /// Optional structured fields merged into the HTTP JSON error body (`IA-4`).
+    pub details: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl OpError {
@@ -21,6 +23,7 @@ impl OpError {
         Self {
             message: message.into(),
             uncertain: false,
+            details: None,
         }
     }
 
@@ -30,6 +33,25 @@ impl OpError {
         Self {
             message: message.into(),
             uncertain: true,
+            details: None,
+        }
+    }
+
+    /// Construct a structured HTTP 409 capacity/contention refusal (`IA-4`).
+    pub fn capacity(
+        message: impl Into<String>,
+        code: &str,
+        mut extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        extra.insert(
+            "code".to_string(),
+            serde_json::Value::String(code.to_string()),
+        );
+        extra.insert("retryable".to_string(), serde_json::Value::Bool(true));
+        Self {
+            message: message.into(),
+            uncertain: false,
+            details: Some(extra),
         }
     }
 }

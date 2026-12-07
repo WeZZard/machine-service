@@ -65,3 +65,48 @@ Feature: Hygiene and coexistence on durable machines
     And the background process is still running
     When the orchestrator releases the lease
     Then the background process ends and the hygiene record is complete
+
+  @AC-71 @TL-1 @TL-2
+  Scenario: Node role configuration guards control instances from unpinned exclusive leases
+    Given an invalid MACHINE_SERVICE_ROLE value
+    When machine-service starts
+    Then startup fails naming control and worker
+    Given an instance configured with MACHINE_SERVICE_ROLE=control
+    When a caller sends POST /acquire with isolation "exclusive" without allow_control
+    Then the service refuses with HTTP 409 and code ROLE_CONTROL_EXCLUDED and retryable true
+    When the caller sends POST /acquire with isolation "exclusive" and allow_control true
+    Then the acquisition succeeds
+
+  @AC-72 @TL-1 @TL-2
+  Scenario: GET /machines publishes role, resources, isolation_state, and telemetry
+    Given a running machine-service instance
+    When a client requests GET /machines
+    Then the response carries top-level instance, machine_id, role, resources, isolation_state, and telemetry
+    And telemetry includes cpu_busy_pct, memory_pressure, thermal_state, hid_idle_seconds, ci_runner_busy, and sampled_at
+
+  @AC-73 @TL-2
+  Scenario: Exclusive isolation enforces whole-host mutual exclusion across virtual and durable leases
+    Given a worker instance offering both virtual machines and a durable machine
+    When a caller acquires a virtual machine with isolation "exclusive"
+    Then GET /machines reports isolation_state mode "exclusive" with exclusive_lease_id set
+    And a subsequent shared virtual acquire and a subsequent durable acquire are both refused with HTTP 409 and code EXCLUSIVE_LEASE_HELD
+    When the exclusive virtual lease is released and a shared virtual lease is acquired
+    Then a subsequent exclusive durable acquire is refused with HTTP 409 and code SHARED_LEASES_ACTIVE
+
+  @AC-74 @TL-2
+  Scenario: Exclusive isolation refuses unhealthy host telemetry and busy CI runners
+    Given a worker instance whose telemetry reports cpu_busy_pct >= 35 or memory_pressure "warn" or thermal_state "serious"
+    When a caller sends POST /acquire with isolation "exclusive"
+    Then the service refuses with HTTP 409 and code TELEMETRY_UNHEALTHY and retryable true
+    Given a worker instance whose CI runner is busy
+    When a caller sends POST /acquire with isolation "exclusive"
+    Then the service refuses with HTTP 409 and code CI_RUNNER_BUSY and retryable true
+    When a caller sends POST /acquire with default shared isolation
+    Then the shared acquisition succeeds without refusing on the busy CI runner
+
+  @AC-75 @TL-1 @TL-2
+  Scenario: Shared virtual acquisitions enforce CPU and memory reservation budgets
+    Given a worker instance whose host resource budget is 12 logical CPUs and 24576 MB memory
+    When two shared virtual machines reserve 6 CPUs and 8192 MB each
+    Then GET /machines reports reserved_cpus 12 and reserved_memory_mb 16384
+    And a third shared virtual acquire requiring 6 CPUs is refused with HTTP 409 and code RESOURCE_BUDGET_EXCEEDED and retryable true

@@ -83,9 +83,34 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+/// Effective CPU allocation reserved by one active virtual VM record (`IA-3`).
+pub(crate) fn effective_vm_cpu(record: &Value) -> i64 {
+    record
+        .get("configuration")
+        .and_then(|c| c.get("effective"))
+        .and_then(|e| e.get("cpu"))
+        .and_then(Value::as_i64)
+        .or_else(|| record.get("cpu").and_then(Value::as_i64))
+        .filter(|v| *v > 0)
+        .unwrap_or(6)
+}
+
+/// Effective memory allocation in MiB reserved by one active virtual VM record
+/// (`IA-3`).
+pub(crate) fn effective_vm_memory_mb(record: &Value) -> i64 {
+    record
+        .get("configuration")
+        .and_then(|c| c.get("effective"))
+        .and_then(|e| e.get("memory_mb"))
+        .and_then(Value::as_i64)
+        .or_else(|| record.get("memory_mb").and_then(Value::as_i64))
+        .filter(|v| *v > 0)
+        .unwrap_or(16384)
+}
+
 impl Service {
     /// Acquire a fresh lease, reserving under the state lock and provisioning
-    /// outside it.
+    /// outside it. Defaults to `shared` isolation with `allow_control = false`.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire(
         &self,
@@ -103,6 +128,48 @@ impl Service {
         expected_source_fingerprint: Option<&Value>,
         vnc: bool,
         egress: bool,
+    ) -> OpResult<Value> {
+        self.acquire_with_options(
+            purpose,
+            image,
+            env,
+            ttl_hours,
+            cpu,
+            memory_mb,
+            disk_gb,
+            wait,
+            network,
+            profile,
+            source,
+            expected_source_fingerprint,
+            vnc,
+            egress,
+            crate::telemetry::IsolationMode::Shared,
+            false,
+        )
+    }
+
+    /// Acquire a fresh lease with explicit host isolation mode and control-node
+    /// override (`IA-3`, DC-359).
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_options(
+        &self,
+        purpose: &str,
+        image: &str,
+        env: &str,
+        ttl_hours: &Value,
+        cpu: Option<i64>,
+        memory_mb: Option<i64>,
+        disk_gb: Option<i64>,
+        wait: bool,
+        network: &str,
+        profile: Option<&str>,
+        source: &str,
+        expected_source_fingerprint: Option<&Value>,
+        vnc: bool,
+        egress: bool,
+        isolation: crate::telemetry::IsolationMode,
+        allow_control: bool,
     ) -> OpResult<Value> {
         let configuration =
             acquisition_options::resolve(cpu, memory_mb, disk_gb, wait, ttl_hours, vnc)
@@ -255,7 +322,9 @@ impl Service {
             self.pack_dir(name)?;
         }
 
-        // Phase 1: reserve a lease slot under the cross-process lock.
+        // Phase 1: reserve a lease slot under the host-wide admission lock and
+        // cross-process state lock (`IA-3`).
+        let instance_name = self.instance_name();
         let clone_prefix = cfg
             .get("clone_prefix")
             .and_then(Value::as_str)
@@ -272,8 +341,14 @@ impl Service {
         let base_for_record = base.clone();
         let chosen_for_record = chosen.clone();
         let slot_holders = std::cell::RefCell::new(None::<String>);
-        let reservation = self.state.update(
-            |data| {
+        let reservation = {
+            let _admission = self
+                .admission
+                .lock()
+                .map_err(|_| OpError::new("host admission lock poisoned"))?;
+            self.state.update(
+                |data| {
+                let now = unix_now();
                 let vms = vms_mut(data);
                 for record in vms.values() {
                     let same_purpose = record.get("purpose").and_then(Value::as_str)
@@ -287,8 +362,111 @@ impl Service {
                         )));
                     }
                 }
+                if self.config.role == crate::config::NodeRole::Control
+                    && isolation == crate::telemetry::IsolationMode::Exclusive
+                    && !allow_control
+                {
+                    return Err(OpError::capacity(
+                        format!(
+                            "control node {instance_name} refuses unpinned exclusive leases (role=control)"
+                        ),
+                        "ROLE_CONTROL_EXCLUDED",
+                        Map::new(),
+                    ));
+                }
                 let active_records: Vec<&Value> =
                     vms.values().filter(|record| active(record)).collect();
+                let active_durable = self
+                    .durable()
+                    .and_then(|durable| durable.active_lease_record());
+                let mut all_active_summaries: Vec<Value> = active_records
+                    .iter()
+                    .map(|record| Service::summarize_lease(record, "virtual", now))
+                    .collect();
+                if let Some(durable_record) = &active_durable {
+                    all_active_summaries.push(Service::summarize_lease(
+                        durable_record,
+                        "durable",
+                        now,
+                    ));
+                }
+                let active_exclusive = active_records
+                    .iter()
+                    .copied()
+                    .find(|record| {
+                        crate::telemetry::IsolationMode::of_record(record)
+                            == crate::telemetry::IsolationMode::Exclusive
+                    })
+                    .or_else(|| {
+                        active_durable.as_ref().filter(|record| {
+                            crate::telemetry::IsolationMode::of_record(record)
+                                == crate::telemetry::IsolationMode::Exclusive
+                        })
+                    });
+                if let Some(holder) = active_exclusive {
+                    let holder_purpose = holder
+                        .get("purpose")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let holder_id = holder
+                        .get("lease_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "active_leases".to_string(),
+                        Value::Array(all_active_summaries),
+                    );
+                    return Err(OpError::capacity(
+                        format!(
+                            "exclusive lease held on {instance_name} (purpose {holder_purpose}, lease_id {holder_id})"
+                        ),
+                        "EXCLUSIVE_LEASE_HELD",
+                        extra,
+                    ));
+                }
+                if isolation == crate::telemetry::IsolationMode::Exclusive
+                    && !all_active_summaries.is_empty()
+                {
+                    let count = all_active_summaries.len();
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "active_leases".to_string(),
+                        Value::Array(all_active_summaries),
+                    );
+                    return Err(OpError::capacity(
+                        format!(
+                            "exclusive isolation refused on {instance_name}: {count} shared lease(s) active"
+                        ),
+                        "SHARED_LEASES_ACTIVE",
+                        extra,
+                    ));
+                }
+                if isolation == crate::telemetry::IsolationMode::Exclusive {
+                    let telemetry = self.host_telemetry();
+                    if telemetry.ci_runner_busy {
+                        let mut extra = Map::new();
+                        extra.insert("telemetry".to_string(), telemetry.to_json());
+                        return Err(OpError::capacity(
+                            format!(
+                                "exclusive isolation refused on {instance_name}: CI runner is busy"
+                            ),
+                            "CI_RUNNER_BUSY",
+                            extra,
+                        ));
+                    }
+                    if let Some(detail) = telemetry.exclusive_unhealthy_reason() {
+                        let mut extra = Map::new();
+                        extra.insert("telemetry".to_string(), telemetry.to_json());
+                        return Err(OpError::capacity(
+                            format!(
+                                "exclusive isolation refused on {instance_name}: host telemetry unhealthy ({detail})"
+                            ),
+                            "TELEMETRY_UNHEALTHY",
+                            extra,
+                        ));
+                    }
+                }
                 if kind_for_record == "macos" {
                     let mac_active = active_records
                         .iter()
@@ -306,16 +484,55 @@ impl Service {
                             .collect::<Vec<_>>()
                             .join(", ");
                         *slot_holders.borrow_mut() = Some(holders);
-                        let extra = match self.host.host_macos_guests() {
+                        let extra_text = match self.host.host_macos_guests() {
                             Some(guests) => format!(
                                 "; host-wide Virtualization.framework guests: {guests} ({} not ours)",
                                 guests as i64 - mac_active as i64
                             ),
                             None => "; host-wide gauge unavailable".to_string(),
                         };
-                        return Err(OpError::new(format!(
-                            "macOS VM limit reached ({MAX_MACOS_RUNNING} active); release one first{extra}"
-                        )));
+                        let mut extra = Map::new();
+                        extra.insert(
+                            "active_leases".to_string(),
+                            Value::Array(all_active_summaries),
+                        );
+                        return Err(OpError::capacity(
+                            format!(
+                                "macOS VM limit reached ({MAX_MACOS_RUNNING} active); release one first{extra_text}"
+                            ),
+                            "MACOS_VM_LIMIT_REACHED",
+                            extra,
+                        ));
+                    }
+                }
+                if isolation == crate::telemetry::IsolationMode::Shared {
+                    if let Some((limit_cpus, limit_mem_mb)) = self.host.host_resources() {
+                        let reserved_cpus: i64 = active_records
+                            .iter()
+                            .map(|record| effective_vm_cpu(record))
+                            .sum();
+                        let reserved_mem_mb: i64 = active_records
+                            .iter()
+                            .map(|record| effective_vm_memory_mb(record))
+                            .sum();
+                        let req_cpu = effective_cpu.unwrap_or(6);
+                        let req_mem = effective_memory_mb.unwrap_or(16384);
+                        if reserved_cpus + req_cpu > limit_cpus
+                            || reserved_mem_mb + req_mem > limit_mem_mb
+                        {
+                            let mut extra = Map::new();
+                            extra.insert(
+                                "active_leases".to_string(),
+                                Value::Array(all_active_summaries),
+                            );
+                            return Err(OpError::capacity(
+                                format!(
+                                    "host resource budget reached on {instance_name} (requested {req_cpu} CPU / {req_mem} MB, reserved {reserved_cpus}/{limit_cpus} CPU and {reserved_mem_mb}/{limit_mem_mb} MB)"
+                                ),
+                                "RESOURCE_BUDGET_EXCEEDED",
+                                extra,
+                            ));
+                        }
                     }
                 }
                 let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
@@ -323,12 +540,18 @@ impl Service {
                 // launcher deletes them and no others (DC-246).
                 let owned = crate::second::vm_prefix();
                 let vm = format!("{owned}{clone_prefix}{purpose_for_record}-{suffix}");
-                let now = unix_now();
                 let mut record = Map::new();
                 record.insert("vm".to_string(), Value::String(vm.clone()));
                 record.insert(
                     "purpose".to_string(),
                     Value::String(purpose_for_record.clone()),
+                );
+                // Store host isolation mode under `host_isolation` so it never
+                // collides with the network egress verification object stored
+                // under `isolation` on `internet` guests (and absent on `nat`).
+                record.insert(
+                    "host_isolation".to_string(),
+                    Value::String(isolation.as_str().to_string()),
                 );
                 record.insert(
                     "image".to_string(),
@@ -432,7 +655,8 @@ impl Service {
                 Ok(vm.clone())
             },
             Option::<fn(&Map<String, Value>)>::None,
-        );
+        )
+        };
         let vm = match reservation {
             Ok(vm) => vm,
             Err(error) => {

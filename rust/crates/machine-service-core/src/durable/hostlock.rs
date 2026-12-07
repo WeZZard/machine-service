@@ -39,6 +39,8 @@ pub struct Holder {
     pub ttl_expires_at: f64,
     /// When the holder's own GC reclaims the lease, Unix seconds.
     pub reclaim_at: f64,
+    /// Isolation mode of the held lease (`"shared"` or `"exclusive"`, IA-3).
+    pub isolation: String,
 }
 
 impl Holder {
@@ -50,6 +52,7 @@ impl Holder {
             "name": self.name,
             "ttl_expires_at": self.ttl_expires_at,
             "reclaim_at": self.reclaim_at,
+            "isolation": self.isolation,
         })
     }
 
@@ -62,6 +65,7 @@ impl Holder {
             name: text("name").unwrap_or_default(),
             ttl_expires_at: value.get("ttl_expires_at").and_then(Value::as_f64)?,
             reclaim_at: value.get("reclaim_at").and_then(Value::as_f64)?,
+            isolation: text("isolation").unwrap_or_else(|| "shared".to_string()),
         })
     }
 
@@ -276,6 +280,7 @@ mod tests {
             name: "mac".to_string(),
             ttl_expires_at: reclaim_at - 10.0,
             reclaim_at,
+            isolation: "shared".to_string(),
         }
     }
 

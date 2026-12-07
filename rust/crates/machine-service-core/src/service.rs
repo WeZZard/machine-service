@@ -48,6 +48,12 @@ pub struct Service {
     /// The relay link, when `MACHINE_SERVICE_GUEST_LINK=relay` started it
     /// (`docs/arch/broker.md`).
     pub(crate) relay: std::sync::OnceLock<Arc<crate::relay::Relay>>,
+    /// Host-wide admission lock serializing virtual and durable reservation
+    /// checks (`docs/arch/isolation-and-admission.md`, IA-3). Strict lock
+    /// order: `admission` outer -> `state` / `DurableMachine.store` inner.
+    pub(crate) admission: Arc<Mutex<()>>,
+    /// Attached durable machine for cross-kind isolation coordination (`IA-3`).
+    pub(crate) durable: std::sync::OnceLock<Arc<crate::durable::DurableMachine>>,
 }
 
 impl Service {
@@ -111,8 +117,103 @@ impl Service {
             absent_passes: Mutex::new(HashMap::new()),
             guest_sessions: Mutex::new(HashMap::new()),
             relay: std::sync::OnceLock::new(),
+            admission: Arc::new(Mutex::new(())),
+            durable: std::sync::OnceLock::new(),
         }
     }
+
+    /// Attach the daemon's durable machine so virtual and durable leases share
+    /// whole-host isolation accounting (`IA-3`).
+    pub fn install_durable(&self, durable: Arc<crate::durable::DurableMachine>) {
+        let _ = self.durable.set(durable);
+    }
+
+    /// The daemon's durable machine, when installed.
+    pub fn durable(&self) -> Option<&Arc<crate::durable::DurableMachine>> {
+        self.durable.get()
+    }
+
+    /// The instance label used in admission messages and snapshots.
+    pub fn instance_name(&self) -> String {
+        self.durable()
+            .map(|d| d.name())
+            .unwrap_or_else(|| crate::durable::config::instance_id())
+    }
+
+    /// Active virtual machine lease records (`ACTIVE_STATES`).
+    pub fn active_virtual_leases(&self) -> Vec<Value> {
+        let Ok(data) = self.state.read() else {
+            return Vec::new();
+        };
+        data.get("vms")
+            .and_then(Value::as_object)
+            .map(|vms| {
+                vms.values()
+                    .filter(|record| {
+                        record
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| crate::lines::ACTIVE_STATES.contains(&s))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Host telemetry snapshot for admission and `GET /machines` (`IA-2`).
+    pub fn host_telemetry(&self) -> crate::telemetry::HostTelemetry {
+        self.host
+            .telemetry()
+            .unwrap_or_else(|| crate::telemetry::HostTelemetry::nominal_idle(false))
+    }
+
+    /// Summarize a lease record for structured HTTP 409 `active_leases` (`IA-4`).
+    pub fn summarize_lease(record: &Value, kind: &str, now: f64) -> Value {
+        let name = record
+            .get("name")
+            .or_else(|| record.get("vm"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let lease_id = record
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let purpose = record
+            .get("purpose")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let isolation = crate::telemetry::IsolationMode::of_record(record).as_str();
+        let ttl_rem = record
+            .get("ttl_expires_at")
+            .and_then(Value::as_f64)
+            .map(|exp| ((exp - now).max(0.0)).round() as i64);
+        serde_json::json!({
+            "name": name,
+            "lease_id": lease_id,
+            "purpose": purpose,
+            "kind": kind,
+            "isolation": isolation,
+            "ttl_remaining_seconds": ttl_rem,
+        })
+    }
+}
+
+impl crate::durable::lease::HostPeer for Service {
+    fn active_virtual_leases(&self) -> Vec<Value> {
+        self.active_virtual_leases()
+    }
+
+    fn telemetry(&self) -> crate::telemetry::HostTelemetry {
+        self.host_telemetry()
+    }
+
+    fn admission_lock(&self) -> &Mutex<()> {
+        &self.admission
+    }
+}
+
+impl Service {
 
     /// Read the image catalog, rebuilding it first when its files changed
     /// (IC-3).

@@ -48,6 +48,11 @@ Each scenario names the [test layer](../arch/test-layers.md) that runs it. Stori
 5. AC-31: The inventory before and after is recorded and never refuses (US28, TL-2, TL-6).
 6. AC-32: A lease coexists with the CI runner (US29, TL-6).
 7. AC-33: A service restart keeps the durable lease (US28, TL-2).
+8. AC-71: Node role configuration validates `MACHINE_SERVICE_ROLE` and blocks unpinned exclusive leases on `control` instances unless `allow_control` is set (US39, TL-1, TL-2).
+9. AC-72: `GET /machines` reports top-level `instance`, `machine_id`, `role`, `resources`, `isolation_state`, and zero-subprocess `telemetry` (US39, TL-1, TL-2).
+10. AC-73: `isolation: "exclusive"` enforces whole-host mutual exclusion across virtual and durable leases on the same instance (US39, TL-2).
+11. AC-74: `isolation: "exclusive"` refuses admission on busy CI runners or unhealthy host telemetry while `shared` leases keep non-refusing CI coexistence (US39, TL-2).
+12. AC-75: `shared` virtual acquisitions enforce host CPU and memory reservation budgets and refuse oversubscription with structured HTTP 409 `RESOURCE_BUDGET_EXCEEDED` (US39, TL-1, TL-2).
 
 ## Operator
 

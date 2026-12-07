@@ -37,6 +37,55 @@ pub struct Config {
     pub port: u16,
     /// How exec, push and pull reach the guest.
     pub guest_link: GuestLink,
+    /// Operational node role (`worker` default or `control`, IA-1, DC-359).
+    pub role: NodeRole,
+}
+
+/// Environment variable configuring [`NodeRole`] (`IA-1`, DC-359).
+pub const ROLE_VARIABLE: &str = "MACHINE_SERVICE_ROLE";
+
+/// Operational role of one `machine-service` instance (`IA-1`, DC-359).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeRole {
+    /// Dedicated compute worker accepting both `shared` and `exclusive` leases.
+    #[default]
+    Worker,
+    /// Control and development hub accepting `shared` leases and refusing
+    /// unpinned `exclusive` leases unless `allow_control: true` is set.
+    Control,
+}
+
+impl NodeRole {
+    /// Parse a role string (`None`, `""`, or `"worker"` => `Worker`;
+    /// `"control"` => `Control`).
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("") | Some("worker") => Ok(NodeRole::Worker),
+            Some("control") => Ok(NodeRole::Control),
+            Some(other) => Err(format!(
+                "{ROLE_VARIABLE} must be control or worker; got {other:?}"
+            )),
+        }
+    }
+
+    /// Read `MACHINE_SERVICE_ROLE` from the process environment.
+    pub fn from_environment() -> Result<Self, String> {
+        match std::env::var(ROLE_VARIABLE) {
+            Ok(value) => Self::parse(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Ok(NodeRole::Worker),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{ROLE_VARIABLE} is not valid UTF-8"))
+            }
+        }
+    }
+
+    /// Wire name of this role.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeRole::Worker => "worker",
+            NodeRole::Control => "control",
+        }
+    }
 }
 
 /// How exec, push and pull reach the guest (`docs/arch/guest-session.md`,
@@ -130,6 +179,7 @@ impl Config {
             host,
             port,
             guest_link: GuestLink::Ssh,
+            role: NodeRole::Worker,
         }
     }
 
@@ -173,6 +223,7 @@ impl Config {
             host: get(exports, "MACHINE_SERVICE_HOST"),
             port,
             guest_link: GuestLink::Ssh,
+            role: NodeRole::Worker,
         }
     }
 

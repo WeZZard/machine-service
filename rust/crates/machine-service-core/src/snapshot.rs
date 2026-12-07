@@ -72,7 +72,94 @@ pub fn snapshot(service: &Service) -> OpResult<Value> {
             vms.insert(vm.clone(), Value::Object(result));
         }
     }
+    let mut active_virtual: Vec<&Value> = Vec::new();
+    if let Some(records) = data.get("vms").and_then(Value::as_object) {
+        for record in records.values() {
+            if record
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| crate::lines::ACTIVE_STATES.contains(&s))
+            {
+                active_virtual.push(record);
+            }
+        }
+    }
+    let active_durable = service
+        .durable()
+        .and_then(|durable| durable.active_lease_record());
+    let (logical_cpus, memory_mb) = service.host.reported_host_resources();
+    let mut reserved_cpus: i64 = active_virtual
+        .iter()
+        .map(|record| crate::ops::effective_vm_cpu(record))
+        .sum();
+    let mut reserved_memory_mb: i64 = active_virtual
+        .iter()
+        .map(|record| crate::ops::effective_vm_memory_mb(record))
+        .sum();
+
+    let exclusive_lease_id = active_virtual
+        .iter()
+        .copied()
+        .find(|record| {
+            crate::telemetry::IsolationMode::of_record(record)
+                == crate::telemetry::IsolationMode::Exclusive
+        })
+        .or_else(|| {
+            active_durable.as_ref().filter(|record| {
+                crate::telemetry::IsolationMode::of_record(record)
+                    == crate::telemetry::IsolationMode::Exclusive
+            })
+        })
+        .and_then(|record| record.get("lease_id").and_then(Value::as_str))
+        .map(str::to_string);
+
+    let isolation_state = if let Some(lease_id) = exclusive_lease_id {
+        reserved_cpus = logical_cpus;
+        reserved_memory_mb = memory_mb;
+        json!({
+            "mode": "exclusive",
+            "exclusive_lease_id": lease_id,
+            "shared_lease_count": 0,
+        })
+    } else {
+        let shared_count = active_virtual.len() + usize::from(active_durable.is_some());
+        if shared_count > 0 {
+            json!({
+                "mode": "shared",
+                "exclusive_lease_id": null,
+                "shared_lease_count": shared_count,
+            })
+        } else {
+            json!({
+                "mode": "idle",
+                "exclusive_lease_id": null,
+                "shared_lease_count": 0,
+            })
+        }
+    };
+
+    let gib = |mb: i64| ((mb as f64 / 1024.0) * 100.0).round() / 100.0;
+    let resources = json!({
+        "logical_cpus": logical_cpus,
+        "memory_mb": memory_mb,
+        "memory_gib": number(gib(memory_mb)),
+        "reserved_cpus": reserved_cpus,
+        "reserved_memory_mb": reserved_memory_mb,
+        "reserved_memory_gib": number(gib(reserved_memory_mb)),
+    });
+    let telemetry = service.host_telemetry().to_json();
+    let instance_name = service.instance_name();
+    let machine_id = service
+        .durable()
+        .and_then(|durable| durable.machine_id.clone());
+
     Ok(json!({
+        "instance": instance_name,
+        "machine_id": machine_id,
+        "role": service.config.role.as_str(),
+        "resources": resources,
+        "isolation_state": isolation_state,
+        "telemetry": telemetry,
         "machines": vms,
         "limits": {"max_macos_running": MAX_MACOS_RUNNING, "grace_hours": hours_value(grace_hours())},
         "pilot_repo": service.config.pilot.as_ref().map(|pilot| pilot.to_string_lossy()),

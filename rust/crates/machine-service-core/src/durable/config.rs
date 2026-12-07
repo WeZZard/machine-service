@@ -50,6 +50,8 @@ pub const DAILY_REFRESH_S: f64 = 24.0 * 3600.0;
 pub struct DurableConfig {
     /// Whether this instance exposes its Mac as a durable machine (DC-39).
     pub exposed: bool,
+    /// Operational node role (`worker` default or `control`, IA-1, DC-359).
+    pub role: crate::config::NodeRole,
     /// The instance ID, which is also the durable machine's name (MM-2).
     pub instance: String,
     /// The service account's home folder. A session keeps it as `HOME`
@@ -102,6 +104,7 @@ impl DurableConfig {
         probe: Option<Vec<String>>,
     ) -> Result<Self, String> {
         let exposed = parse_exposure(std::env::var(EXPOSE_VARIABLE).ok().as_deref())?;
+        let role = crate::config::NodeRole::from_environment()?;
         let (user, uid, password_home) = account();
         let home = std::env::var_os("HOME")
             .filter(|value| !value.is_empty())
@@ -124,6 +127,7 @@ impl DurableConfig {
         let disk_warn_bytes = parse_disk_warn(std::env::var(DISK_WARN_VARIABLE).ok().as_deref())?;
         Ok(Self {
             exposed,
+            role,
             instance: read_instance_name()?,
             workspace_root: home.join("machine-service/leases"),
             ci_root: home.join("actions-runner"),
