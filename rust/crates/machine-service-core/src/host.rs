@@ -552,7 +552,6 @@ impl Host for RealHost {
     }
 
     fn reported_host_resources(&self) -> (i64, i64) {
-        crate::telemetry::test_resource_budget()
-            .unwrap_or_else(crate::telemetry::host_hw_resources)
+        crate::telemetry::test_resource_budget().unwrap_or_else(crate::telemetry::host_hw_resources)
     }
 }

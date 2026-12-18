@@ -399,7 +399,7 @@ fn test_parallel_same_purpose_different_images_both_win() {
 }
 
 #[test]
-fn test_parallel_same_purpose_same_image_one_wins() {
+fn test_parallel_same_purpose_same_image_both_win() {
     let fixture = common::Fixture::new();
     let service = Arc::clone(&fixture.service);
     let first = {
@@ -414,18 +414,10 @@ fn test_parallel_same_purpose_same_image_one_wins() {
             service_acquire(&service, "dup", "ubuntu2404", "none", &json!(24), true)
         })
     };
-    let outcomes = [
-        first.join().expect("thread"),
-        second.join().expect("thread"),
-    ];
-    let errors: Vec<String> = outcomes
-        .into_iter()
-        .filter_map(Result::err)
-        .map(|error| error.to_string())
-        .collect();
-    assert_eq!(errors.len(), 1);
-    assert!(errors[0].contains("already leased"), "{}", errors[0]);
-    assert_eq!(fixture.read_state().len(), 1);
+    let first_rec = first.join().expect("thread").expect("first acquire");
+    let second_rec = second.join().expect("thread").expect("second acquire");
+    assert_ne!(first_rec["vm"], second_rec["vm"]);
+    assert_eq!(fixture.read_state().len(), 2);
 }
 
 // ---------------------------------------------------------------- TTL / GC
@@ -1448,16 +1440,57 @@ fn test_limit_409_without_gauge() {
 }
 
 #[test]
-fn test_gauge_never_gates_acquire() {
-    // Advisory only: even a full host gauge must not block acquires for images
-    // with free machine-service capacity.
+fn test_foreign_macos_gauge_gates_macos_and_exclusive_not_shared_ubuntu() {
     let fixture = common::Fixture::new();
     fixture.host.set_gauge(Some(99));
+    let snap = fixture.snapshot();
+    assert_eq!(snap["resources"]["foreign_macos_guests"], json!(99));
+    assert_eq!(snap["isolation_state"]["foreign_macos_guests"], json!(99));
+    // Shared Ubuntu VMs are not gated by foreign macOS guests.
     let rec = fixture.acquire("u1", "ubuntu2404", "none");
     assert_eq!(rec["state"], json!("running"));
-    // 1 of 2 slots
-    let rec = fixture.acquire("m1", "macos26", "none");
-    assert_eq!(rec["state"], json!("running"));
+    // macOS VMs count foreign Virtualization.framework guests against MAX_MACOS_RUNNING.
+    let mac_err = fixture
+        .try_acquire("m1", "macos26", "none", &json!(24), true)
+        .expect_err("foreign macOS guests must gate macOS VM acquires");
+    assert_eq!(
+        mac_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str),
+        Some("MACOS_VM_LIMIT_REACHED")
+    );
+    // Exclusive leases refuse any host running foreign macOS guests.
+    let excl_err = fixture
+        .service
+        .acquire_with_options(
+            "u-excl",
+            "ubuntu2404",
+            "none",
+            &json!(24),
+            None,
+            None,
+            None,
+            true,
+            "nat",
+            None,
+            "base",
+            None,
+            false,
+            false,
+            machine_service_core::telemetry::IsolationMode::Exclusive,
+            false,
+        )
+        .expect_err("foreign macOS guests must block exclusive leases");
+    assert_eq!(
+        excl_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str),
+        Some("SHARED_LEASES_ACTIVE")
+    );
 }
 
 // ------------------------------------------------------- guest network (DC-13)

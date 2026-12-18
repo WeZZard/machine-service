@@ -579,7 +579,7 @@ mod tests {
         ]);
         let filters = Filters {
             kind: Some("durable".into()),
-            require: vec!["metal3".into(), "ci-idle".into()],
+            require: vec!["metal3".into()],
         };
         let table = format_table(&list, &filters);
         assert!(!table.contains("mac-a"), "{table}");

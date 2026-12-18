@@ -133,7 +133,9 @@ impl HostTelemetry {
         let mut reasons = Vec::new();
         if let Some(cpu) = self.cpu_busy_pct {
             if cpu >= EXCLUSIVE_MAX_CPU_BUSY_PCT {
-                reasons.push(format!("cpu_busy_pct={cpu:.1}% >= {EXCLUSIVE_MAX_CPU_BUSY_PCT:.1}%"));
+                reasons.push(format!(
+                    "cpu_busy_pct={cpu:.1}% >= {EXCLUSIVE_MAX_CPU_BUSY_PCT:.1}%"
+                ));
             }
         }
         if let Some(pressure) = self.memory_pressure.as_deref() {
@@ -388,7 +390,10 @@ fn sample_thermal_state() -> Option<String> {
     let mut token: libc::c_int = 0;
     // SAFETY: static NUL-terminated notification name and stack-owned outputs.
     let rc1 = unsafe {
-        notify_register_check(c"com.apple.system.thermalpressurelevel".as_ptr(), &mut token)
+        notify_register_check(
+            c"com.apple.system.thermalpressurelevel".as_ptr(),
+            &mut token,
+        )
     };
     if rc1 != 0 {
         return None;
@@ -532,7 +537,10 @@ mod tests {
         );
         for bad in [json!("none"), json!("dedicated"), json!(123), json!(true)] {
             let err = IsolationMode::parse_json(Some(&bad)).unwrap_err();
-            assert!(err.contains("isolation must be shared or exclusive"), "{err}");
+            assert!(
+                err.contains("isolation must be shared or exclusive"),
+                "{err}"
+            );
         }
         assert_eq!(parse_allow_control(None), Ok(false));
         assert_eq!(parse_allow_control(Some(&Value::Null)), Ok(false));
@@ -548,7 +556,10 @@ mod tests {
         t.thermal_state = Some("fair".to_string());
         assert!(t.exclusive_unhealthy_reason().is_none());
         t.cpu_busy_pct = Some(35.0);
-        assert!(t.exclusive_unhealthy_reason().unwrap().contains("cpu_busy_pct"));
+        assert!(t
+            .exclusive_unhealthy_reason()
+            .unwrap()
+            .contains("cpu_busy_pct"));
         t.cpu_busy_pct = Some(10.0);
         t.memory_pressure = Some("warn".to_string());
         assert!(t

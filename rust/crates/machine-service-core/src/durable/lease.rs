@@ -103,6 +103,10 @@ pub trait HostPeer: Send + Sync {
     fn telemetry(&self) -> crate::telemetry::HostTelemetry;
     /// Shared outer host-wide admission lock (`IA-3`).
     fn admission_lock(&self) -> &Mutex<()>;
+    /// Running macOS guests on the host outside this service's own leases.
+    fn foreign_macos_guests(&self) -> usize {
+        0
+    }
 }
 
 /// The in-memory part of the current lease.
@@ -660,10 +664,11 @@ impl DurableMachine {
                 && isolation == crate::telemetry::IsolationMode::Exclusive
                 && !allow_control
             {
-                let message = format!(
-                    "control node {name} refuses unpinned exclusive leases (role=control)"
-                );
-                self.log(&format!("durable acquire refused (purpose={purpose}): {message}"));
+                let message =
+                    format!("control node {name} refuses unpinned exclusive leases (role=control)");
+                self.log(&format!(
+                    "durable acquire refused (purpose={purpose}): {message}"
+                ));
                 return Reply::capacity(message, "ROLE_CONTROL_EXCLUDED", serde_json::Map::new());
             }
             let Ok(_store) = self.store.lock() else {
@@ -742,6 +747,24 @@ impl DurableMachine {
                 }
             }
             if isolation == crate::telemetry::IsolationMode::Exclusive {
+                let foreign = self
+                    .peer
+                    .get()
+                    .map(|peer| peer.foreign_macos_guests())
+                    .unwrap_or(0);
+                if foreign > 0 {
+                    let message = format!(
+                        "exclusive isolation refused on {name}: {foreign} foreign macOS guest(s) active"
+                    );
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("active_leases".to_string(), Value::Array(Vec::new()));
+                    self.log(&format!(
+                        "durable acquire refused (purpose={purpose}): {message}"
+                    ));
+                    return Reply::capacity(message, "SHARED_LEASES_ACTIVE", extra);
+                }
+            }
+            if isolation == crate::telemetry::IsolationMode::Exclusive {
                 let telemetry = self
                     .peer
                     .get()
@@ -750,9 +773,8 @@ impl DurableMachine {
                         crate::telemetry::sample(&self.config.ci_root, self.config.uid)
                     });
                 if telemetry.ci_runner_busy {
-                    let message = format!(
-                        "exclusive isolation refused on {name}: CI runner is busy"
-                    );
+                    let message =
+                        format!("exclusive isolation refused on {name}: CI runner is busy");
                     let mut extra = serde_json::Map::new();
                     extra.insert("telemetry".to_string(), telemetry.to_json());
                     self.log(&format!(

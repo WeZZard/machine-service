@@ -11,6 +11,8 @@
 //! taken over. A living holder's own GC releases it at TTL plus grace, so a
 //! takeover only ever happens after its instance stopped for good.
 
+#![allow(clippy::result_large_err)]
+
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};

@@ -416,23 +416,21 @@ fn test_a_missing_named_pack_is_refused_never_replaced_by_default() {
 }
 
 #[test]
-fn test_purpose_collision_409() {
+fn test_same_purpose_concurrent_leases_succeed() {
     let live = Live::new();
-    live.request(
+    let first = live.request(
         "POST",
         "/acquire",
         Some(&json!({"purpose": "dup", "image": "ubuntu2404", "env": "none"})),
     );
-    let response = live.request(
+    assert_eq!(first.status, 200, "{}", first.body);
+    let second = live.request(
         "POST",
         "/acquire",
         Some(&json!({"purpose": "dup", "image": "ubuntu2404", "env": "none"})),
     );
-    assert_eq!(response.status, 409);
-    assert!(response.body["error"]
-        .as_str()
-        .expect("error")
-        .contains("already leased"));
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert_ne!(first.body["vm"], second.body["vm"]);
 }
 
 #[test]
@@ -847,7 +845,7 @@ fn test_acquire_old_flag_aliases() {
 }
 
 #[test]
-fn test_acquire_purpose_collision_message() {
+fn test_acquire_same_purpose_cli_succeeds() {
     let live = Live::new();
     live.machctl_ok(&[
         "acquire",
@@ -858,7 +856,7 @@ fn test_acquire_purpose_collision_message() {
         "--env",
         "none",
     ]);
-    let output = live.machctl(&[
+    live.machctl_ok(&[
         "acquire",
         "--purpose",
         "cli-c",
@@ -867,10 +865,6 @@ fn test_acquire_purpose_collision_message() {
         "--env",
         "none",
     ]);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("already leased"), "{stderr}");
-    assert!(stderr.contains("machctl release"), "{stderr}");
 }
 
 #[test]

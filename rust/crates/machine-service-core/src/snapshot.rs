@@ -113,6 +113,14 @@ pub fn snapshot(service: &Service) -> OpResult<Value> {
         .and_then(|record| record.get("lease_id").and_then(Value::as_str))
         .map(str::to_string);
 
+    let own_macos = active_virtual
+        .iter()
+        .filter(|record| record.get("image_kind").and_then(Value::as_str) == Some("macos"))
+        .count();
+    let host_macos_guests = service.host.host_macos_guests();
+    let mac_taken = macos_slots_taken(active_virtual.iter().copied(), host_macos_guests);
+    let foreign_macos_guests = mac_taken.saturating_sub(own_macos);
+
     let isolation_state = if let Some(lease_id) = exclusive_lease_id {
         reserved_cpus = logical_cpus;
         reserved_memory_mb = memory_mb;
@@ -120,6 +128,7 @@ pub fn snapshot(service: &Service) -> OpResult<Value> {
             "mode": "exclusive",
             "exclusive_lease_id": lease_id,
             "shared_lease_count": 0,
+            "foreign_macos_guests": foreign_macos_guests,
         })
     } else {
         let shared_count = active_virtual.len() + usize::from(active_durable.is_some());
@@ -128,12 +137,14 @@ pub fn snapshot(service: &Service) -> OpResult<Value> {
                 "mode": "shared",
                 "exclusive_lease_id": null,
                 "shared_lease_count": shared_count,
+                "foreign_macos_guests": foreign_macos_guests,
             })
         } else {
             json!({
                 "mode": "idle",
                 "exclusive_lease_id": null,
                 "shared_lease_count": 0,
+                "foreign_macos_guests": foreign_macos_guests,
             })
         }
     };
@@ -146,6 +157,10 @@ pub fn snapshot(service: &Service) -> OpResult<Value> {
         "reserved_cpus": reserved_cpus,
         "reserved_memory_mb": reserved_memory_mb,
         "reserved_memory_gib": number(gib(reserved_memory_mb)),
+        "macos_running": own_macos,
+        "macos_limit": MAX_MACOS_RUNNING,
+        "host_macos_guests": host_macos_guests,
+        "foreign_macos_guests": foreign_macos_guests,
     });
     let telemetry = service.host_telemetry().to_json();
     let instance_name = service.instance_name();
@@ -291,7 +306,7 @@ fn number(value: f64) -> Value {
 /// macOS slots taken on the host, as an advisory figure for `acquirable`
 /// (DC-18): this service's active macOS leases, or, when more, the host's
 /// Virtualization.framework guests less this service's other active guests.
-fn macos_slots_taken<'a>(
+pub(crate) fn macos_slots_taken<'a>(
     active: impl IntoIterator<Item = &'a Value>,
     host_guests: Option<usize>,
 ) -> usize {

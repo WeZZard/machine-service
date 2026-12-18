@@ -248,7 +248,7 @@ impl McpRelay {
     /// touches an installed instance (intents; DC-245, DC-346).
     pub fn acquire(
         &mut self,
-        task: &str,
+        label: &str,
         what: Acquire<'_>,
         ttl_hours: f64,
         instance: &str,
@@ -257,7 +257,7 @@ impl McpRelay {
             .iter()
             .map(|(name, path)| json!({"name": name, "path": path}))
             .collect();
-        let mut arguments = json!({"task": task, "extractions": declared, "ttlHours": ttl_hours});
+        let mut arguments = json!({"label": label, "extractions": declared, "ttlHours": ttl_hours});
         match what {
             Acquire::Image(image) => {
                 arguments["image"] = json!(image);

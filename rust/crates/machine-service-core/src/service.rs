@@ -137,7 +137,7 @@ impl Service {
     pub fn instance_name(&self) -> String {
         self.durable()
             .map(|d| d.name())
-            .unwrap_or_else(|| crate::durable::config::instance_id())
+            .unwrap_or_else(crate::durable::config::instance_id)
     }
 
     /// Active virtual machine lease records (`ACTIVE_STATES`).
@@ -175,14 +175,8 @@ impl Service {
             .or_else(|| record.get("vm"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let lease_id = record
-            .get("lease_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let purpose = record
-            .get("purpose")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let lease_id = record.get("lease_id").and_then(Value::as_str).unwrap_or("");
+        let purpose = record.get("purpose").and_then(Value::as_str).unwrap_or("");
         let isolation = crate::telemetry::IsolationMode::of_record(record).as_str();
         let ttl_rem = record
             .get("ttl_expires_at")
@@ -211,10 +205,22 @@ impl crate::durable::lease::HostPeer for Service {
     fn admission_lock(&self) -> &Mutex<()> {
         &self.admission
     }
+
+    fn foreign_macos_guests(&self) -> usize {
+        let virtual_leases = self.active_virtual_leases();
+        let own_macos = virtual_leases
+            .iter()
+            .filter(|record| record.get("image_kind").and_then(Value::as_str) == Some("macos"))
+            .count();
+        let taken = crate::snapshot::macos_slots_taken(
+            virtual_leases.iter(),
+            self.host.host_macos_guests(),
+        );
+        taken.saturating_sub(own_macos)
+    }
 }
 
 impl Service {
-
     /// Read the image catalog, rebuilding it first when its files changed
     /// (IC-3).
     pub fn image_catalog(&self) -> CatalogView {

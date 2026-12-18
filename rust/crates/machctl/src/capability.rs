@@ -8,7 +8,7 @@
 use serde_json::Value;
 
 /// The capability names `--require` accepts (CL-2).
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 9] = [
     "metal3",
     "durable",
     "virtual",
@@ -18,7 +18,6 @@ pub const NAMES: [&str; 10] = [
     "cua-driver",
     "claude-code",
     "codex",
-    "ci-idle",
 ];
 
 /// Refuse a name `--require` does not know, listing the ones it does.
@@ -99,7 +98,6 @@ pub fn has(record: &Value, name: &str) -> bool {
         "cua-driver" => installed(record, "cua_driver"),
         "claude-code" => agent_ready(record, "claude_code", "claude_code"),
         "codex" => agent_ready(record, "codex", "codex"),
-        "ci-idle" => ci_idle(record),
         _ => false,
     }
 }
@@ -173,7 +171,6 @@ pub fn choose(instances: &[(String, Vec<Value>)], names: &[String]) -> Vec<Candi
                 names
                     .iter()
                     .filter(|name| name.as_str() != "durable" && name.as_str() != "virtual")
-                    .filter(|name| name.as_str() != "ci-idle")
                     .cloned(),
             );
             if tier == 0 {
@@ -254,7 +251,6 @@ mod tests {
             "xcode",
             "cua-driver",
             "claude-code",
-            "ci-idle",
         ] {
             assert!(has(&mac, name), "{name}");
         }
@@ -264,13 +260,12 @@ mod tests {
         }
         let vm = offer("macos26", true);
         assert!(has(&vm, "virtual") && has(&vm, "xcode"));
-        assert!(!has(&vm, "metal3") && !has(&vm, "ci-idle"));
-        // A Mac without a runner is idle; a busy runner is not.
-        assert!(has(&durable("m", "available", None, true), "ci-idle"));
-        assert!(!has(
-            &durable("m", "available", Some(true), true),
-            "ci-idle"
-        ));
+        assert!(!has(&vm, "metal3"));
+        // CI runner idleness is no longer a `--require` capability filter,
+        // though internal `ci_idle()` still ranks idle Macs ahead of busy ones.
+        assert!(!has(&mac, "ci-idle"));
+        assert!(ci_idle(&durable("m", "available", None, true)));
+        assert!(!ci_idle(&durable("m", "available", Some(true), true)));
     }
 
     /// MM-3: an unknown fact never matches.
@@ -297,9 +292,10 @@ mod tests {
 
     #[test]
     fn cl2_validate_names_the_choices() {
-        assert!(validate(&strings(&["metal3", "ci-idle"])).is_ok());
+        assert!(validate(&strings(&["metal3", "xcode"])).is_ok());
+        assert!(validate(&strings(&["ci-idle"])).is_err());
         let error = validate(&strings(&["metal"])).unwrap_err();
-        assert!(error.contains("\"metal\"") && error.contains("ci-idle"));
+        assert!(error.contains("\"metal\"") && error.contains("xcode"));
         // The report holds no privacy permissions (DC-309).
         assert!(validate(&strings(&["screen-recording"])).is_err());
     }

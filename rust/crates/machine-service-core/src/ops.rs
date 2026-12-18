@@ -350,18 +350,6 @@ impl Service {
                 |data| {
                 let now = unix_now();
                 let vms = vms_mut(data);
-                for record in vms.values() {
-                    let same_purpose = record.get("purpose").and_then(Value::as_str)
-                        == Some(purpose_for_record.as_str());
-                    let same_image = record.get("image").and_then(Value::as_str)
-                        == Some(image_for_record.as_str());
-                    if same_purpose && same_image && active(record) {
-                        let name = record.get("vm").and_then(Value::as_str).unwrap_or("");
-                        return Err(OpError::new(format!(
-                            "purpose '{purpose_for_record}' already leased on image {image_for_record}: {name}"
-                        )));
-                    }
-                }
                 if self.config.role == crate::config::NodeRole::Control
                     && isolation == crate::telemetry::IsolationMode::Exclusive
                     && !allow_control
@@ -442,6 +430,30 @@ impl Service {
                         extra,
                     ));
                 }
+                let host_guests = self.host.host_macos_guests();
+                let mac_active = active_records
+                    .iter()
+                    .filter(|record| {
+                        record.get("image_kind").and_then(Value::as_str) == Some("macos")
+                    })
+                    .count();
+                let mac_taken =
+                    crate::snapshot::macos_slots_taken(active_records.iter().copied(), host_guests);
+                let foreign_macos = mac_taken.saturating_sub(mac_active);
+                if isolation == crate::telemetry::IsolationMode::Exclusive && foreign_macos > 0 {
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "active_leases".to_string(),
+                        Value::Array(all_active_summaries),
+                    );
+                    return Err(OpError::capacity(
+                        format!(
+                            "exclusive isolation refused on {instance_name}: {foreign_macos} foreign macOS guest(s) active"
+                        ),
+                        "SHARED_LEASES_ACTIVE",
+                        extra,
+                    ));
+                }
                 if isolation == crate::telemetry::IsolationMode::Exclusive {
                     let telemetry = self.host_telemetry();
                     if telemetry.ci_runner_busy {
@@ -467,43 +479,35 @@ impl Service {
                         ));
                     }
                 }
-                if kind_for_record == "macos" {
-                    let mac_active = active_records
+                if kind_for_record == "macos" && mac_taken >= MAX_MACOS_RUNNING {
+                    let holders = active_records
                         .iter()
                         .filter(|record| {
                             record.get("image_kind").and_then(Value::as_str) == Some("macos")
                         })
-                        .count();
-                    if mac_active >= MAX_MACOS_RUNNING {
-                        let holders = active_records
-                            .iter()
-                            .filter(|record| {
-                                record.get("image_kind").and_then(Value::as_str) == Some("macos")
-                            })
-                            .map(|record| describe_holder(record))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        *slot_holders.borrow_mut() = Some(holders);
-                        let extra_text = match self.host.host_macos_guests() {
-                            Some(guests) => format!(
-                                "; host-wide Virtualization.framework guests: {guests} ({} not ours)",
-                                guests as i64 - mac_active as i64
-                            ),
-                            None => "; host-wide gauge unavailable".to_string(),
-                        };
-                        let mut extra = Map::new();
-                        extra.insert(
-                            "active_leases".to_string(),
-                            Value::Array(all_active_summaries),
-                        );
-                        return Err(OpError::capacity(
-                            format!(
-                                "macOS VM limit reached ({MAX_MACOS_RUNNING} active); release one first{extra_text}"
-                            ),
-                            "MACOS_VM_LIMIT_REACHED",
-                            extra,
-                        ));
-                    }
+                        .map(|record| describe_holder(record))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    *slot_holders.borrow_mut() = Some(holders);
+                    let extra_text = match host_guests {
+                        Some(guests) => format!(
+                            "; host-wide Virtualization.framework guests: {guests} ({} not ours)",
+                            guests.saturating_sub(mac_active)
+                        ),
+                        None => "; host-wide gauge unavailable".to_string(),
+                    };
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "active_leases".to_string(),
+                        Value::Array(all_active_summaries),
+                    );
+                    return Err(OpError::capacity(
+                        format!(
+                            "macOS VM limit reached ({MAX_MACOS_RUNNING} active); release one first{extra_text}"
+                        ),
+                        "MACOS_VM_LIMIT_REACHED",
+                        extra,
+                    ));
                 }
                 if isolation == crate::telemetry::IsolationMode::Shared {
                     if let Some((limit_cpus, limit_mem_mb)) = self.host.host_resources() {

@@ -116,7 +116,12 @@ impl MixedFixture {
         }));
     }
 
-    fn daemon_env(&self, port: u16, role: Option<&str>, expose_durable: bool) -> Vec<(String, String)> {
+    fn daemon_env(
+        &self,
+        port: u16,
+        role: Option<&str>,
+        expose_durable: bool,
+    ) -> Vec<(String, String)> {
         let user = current_user();
         let mut env: Vec<(String, String)> = self
             .legacy
@@ -299,7 +304,10 @@ fn ac71_role_defaults_to_worker_and_rejects_invalid_startup_value() {
     let machines = get_machines(port);
     assert_eq!(health["role"], "worker", "{health}");
     assert_eq!(machines["role"], "worker", "{machines}");
-    assert_eq!(machines["machines"]["mac-a"]["role"], "worker", "{machines}");
+    assert_eq!(
+        machines["machines"]["mac-a"]["role"], "worker",
+        "{machines}"
+    );
     drop(daemon);
 
     // Empty MACHINE_SERVICE_ROLE -> defaults to worker.
@@ -314,10 +322,7 @@ fn ac71_role_defaults_to_worker_and_rejects_invalid_startup_value() {
     let port = daemon.port();
     assert_eq!(get_health(port)["role"], "worker");
     assert_eq!(get_machines(port)["role"], "worker");
-    assert_eq!(
-        get_machines(port)["machines"]["mac-a"]["role"],
-        "worker"
-    );
+    assert_eq!(get_machines(port)["machines"]["mac-a"]["role"], "worker");
     drop(daemon);
 
     // Invalid MACHINE_SERVICE_ROLE -> fails startup naming valid values.
@@ -351,7 +356,13 @@ fn ac71_control_role_guards_exclusive_without_allow_control_and_validates_inputs
     );
 
     // Invalid isolation and allow_control values fail with HTTP 400 before any reservation.
-    for bad_isolation in [json!("none"), json!("dedicated"), json!(""), json!(123), json!(true)] {
+    for bad_isolation in [
+        json!("none"),
+        json!("dedicated"),
+        json!(""),
+        json!(123),
+        json!(true),
+    ] {
         for target in [
             json!({"image": "ubuntu2404", "purpose": "bad-iso-v", "env": "none", "isolation": bad_isolation}),
             json!({"machine": "mac-control", "purpose": "bad-iso-d", "env": "none", "isolation": bad_isolation}),
@@ -456,7 +467,10 @@ fn ac71_control_role_guards_exclusive_without_allow_control_and_validates_inputs
     );
     assert_eq!(vm_excl.status, 200, "{}", vm_excl.body);
     let vm = vm_excl.body["vm"].as_str().expect("vm").to_string();
-    let vm_lease_id = vm_excl.body["lease_id"].as_str().expect("lease_id").to_string();
+    let vm_lease_id = vm_excl.body["lease_id"]
+        .as_str()
+        .expect("lease_id")
+        .to_string();
     let state = get_machines(port);
     assert_eq!(state["isolation_state"]["mode"], "exclusive");
     assert_eq!(state["isolation_state"]["exclusive_lease_id"], vm_lease_id);
@@ -585,7 +599,11 @@ fn ac72_machines_endpoint_reports_identity_role_resources_isolation_and_live_tel
         "memory_mb": 49152
     }));
     let updated = get_machines(port);
-    assert_approx(updated["telemetry"]["cpu_busy_pct"].as_f64(), 23.5, "cpu_busy_pct");
+    assert_approx(
+        updated["telemetry"]["cpu_busy_pct"].as_f64(),
+        23.5,
+        "cpu_busy_pct",
+    );
     assert_eq!(updated["telemetry"]["memory_pressure"], "warn");
     assert_eq!(updated["telemetry"]["thermal_state"], "fair");
     assert_approx(
@@ -661,7 +679,10 @@ fn ac73_exclusive_virtual_blocks_shared_and_durable_until_release() {
     let machines = get_machines(port);
     assert_eq!(machines["isolation_state"]["mode"], "exclusive");
     assert_eq!(machines["isolation_state"]["exclusive_lease_id"], lease_id);
-    assert_eq!(machines["isolation_state"]["shared_lease_count"].as_u64(), Some(0));
+    assert_eq!(
+        machines["isolation_state"]["shared_lease_count"].as_u64(),
+        Some(0)
+    );
 
     // Shared virtual, exclusive virtual, shared durable, exclusive durable are all blocked.
     for blocked in [
@@ -706,7 +727,10 @@ fn ac73_shared_leases_block_exclusive_across_virtual_and_durable_until_all_relea
     let state = get_machines(port);
     assert_eq!(state["isolation_state"]["mode"], "shared");
     assert!(state["isolation_state"]["exclusive_lease_id"].is_null());
-    assert_eq!(state["isolation_state"]["shared_lease_count"].as_u64(), Some(1));
+    assert_eq!(
+        state["isolation_state"]["shared_lease_count"].as_u64(),
+        Some(1)
+    );
 
     for blocked in [
         json!({"image": "macos26", "purpose": "blk-excl-vm", "isolation": "exclusive", "env": "none"}),
@@ -740,7 +764,10 @@ fn ac73_shared_leases_block_exclusive_across_virtual_and_durable_until_all_relea
     assert_eq!(release_virtual(port, &vm).status, 200);
     let mid = get_machines(port);
     assert_eq!(mid["isolation_state"]["mode"], "shared");
-    assert_eq!(mid["isolation_state"]["shared_lease_count"].as_u64(), Some(1));
+    assert_eq!(
+        mid["isolation_state"]["shared_lease_count"].as_u64(),
+        Some(1)
+    );
     let blk = acquire(
         port,
         json!({"image": "ubuntu2404", "purpose": "blk-excl-while-dur", "isolation": "exclusive", "env": "none"}),
@@ -748,10 +775,16 @@ fn ac73_shared_leases_block_exclusive_across_virtual_and_durable_until_all_relea
     assert_structured_409(&blk, "SHARED_LEASES_ACTIVE", true);
 
     // Releasing the shared durable lease returns the host to idle; exclusive now succeeds.
-    assert_eq!(release_durable(port, "mac-worker", &dur_lease_id).status, 200);
+    assert_eq!(
+        release_durable(port, "mac-worker", &dur_lease_id).status,
+        200
+    );
     let idle = get_machines(port);
     assert_eq!(idle["isolation_state"]["mode"], "idle");
-    assert_eq!(idle["isolation_state"]["shared_lease_count"].as_u64(), Some(0));
+    assert_eq!(
+        idle["isolation_state"]["shared_lease_count"].as_u64(),
+        Some(0)
+    );
 
     let excl = acquire(
         port,
@@ -821,7 +854,10 @@ fn ac73_exclusive_durable_blocks_virtual_and_durable_and_preserves_durable_confl
     }
 
     // Release exclusive durable -> idle -> virtual acquire succeeds again.
-    assert_eq!(release_durable(port, "mac-worker", &dur_lease_id).status, 200);
+    assert_eq!(
+        release_durable(port, "mac-worker", &dur_lease_id).status,
+        200
+    );
     assert_eq!(get_machines(port)["isolation_state"]["mode"], "idle");
     let vm_ok = acquire(
         port,
@@ -894,7 +930,10 @@ fn ac73_concurrent_cross_kind_exclusive_acquires_serialize_atomically() {
                 }),
             )
         });
-        (t1.join().expect("vm thread"), t2.join().expect("dur thread"))
+        (
+            t1.join().expect("vm thread"),
+            t2.join().expect("dur thread"),
+        )
     });
 
     match (res_vm.status, res_dur.status) {
@@ -941,8 +980,15 @@ fn ac73_failed_exclusive_virtual_provision_rolls_back_isolation_state() {
 
     let after = get_machines(port);
     assert_eq!(after["isolation_state"]["mode"], "idle", "{after}");
-    assert!(after["isolation_state"]["exclusive_lease_id"].is_null(), "{after}");
-    assert_eq!(after["resources"]["reserved_cpus"].as_u64(), Some(0), "{after}");
+    assert!(
+        after["isolation_state"]["exclusive_lease_id"].is_null(),
+        "{after}"
+    );
+    assert_eq!(
+        after["resources"]["reserved_cpus"].as_u64(),
+        Some(0),
+        "{after}"
+    );
     assert_eq!(
         after["resources"]["reserved_memory_mb"].as_u64(),
         Some(0),
@@ -1142,7 +1188,10 @@ fn ac75_shared_virtual_enforces_cpu_and_memory_budgets_and_recovers_on_release()
         "reserved_memory_gib",
     );
     assert_eq!(mid["isolation_state"]["mode"], "shared");
-    assert_eq!(mid["isolation_state"]["shared_lease_count"].as_u64(), Some(2));
+    assert_eq!(
+        mid["isolation_state"]["shared_lease_count"].as_u64(),
+        Some(2)
+    );
 
     let refused = acquire(
         port,
@@ -1292,7 +1341,10 @@ fn ac75_shared_virtual_enforces_cpu_and_memory_budgets_and_recovers_on_release()
     );
     assert_ne!(fail_shared.status, 200, "{}", fail_shared.body);
     let after_rollback = get_machines(port);
-    assert_eq!(after_rollback["resources"]["reserved_cpus"].as_u64(), Some(0));
+    assert_eq!(
+        after_rollback["resources"]["reserved_cpus"].as_u64(),
+        Some(0)
+    );
     assert_eq!(
         after_rollback["resources"]["reserved_memory_mb"].as_u64(),
         Some(0)

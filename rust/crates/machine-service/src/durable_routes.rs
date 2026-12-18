@@ -254,7 +254,8 @@ pub fn install(service: &Arc<Service>) -> Result<(), String> {
     )?;
     config.role = service.config.role;
     let machine = Arc::new(DurableMachine::new(config)?);
-    let peer: Arc<dyn machine_service_core::durable::lease::HostPeer> = Arc::<Service>::clone(service);
+    let peer: Arc<dyn machine_service_core::durable::lease::HostPeer> =
+        Arc::<Service>::clone(service);
     machine.attach_host_peer(peer);
     service.install_durable(Arc::clone(&machine));
     MACHINE
